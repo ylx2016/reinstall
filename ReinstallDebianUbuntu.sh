@@ -1582,6 +1582,22 @@ is_same_device_as_root() {
 	[ -n "$root_dev" ] && [ -n "$mnt_dev" ] && [ "$root_dev" = "$mnt_dev" ]
 }
 
+# 某个目录当前真正挂着的文件系统记录：`target fstype source uuid`。
+# findmnt 对 systemd 的自动挂载会输出两层（autofs 占位 + 真实文件系统），
+# 先只读触发，再取最后一层非 autofs。空输出表示没挂着真实文件系统。
+mount_layer_line() {
+	ls "$1" >/dev/null 2>&1 || true
+	findmnt -rno TARGET,FSTYPE,SOURCE,UUID "$1" 2>/dev/null |
+		awk '$2 != "autofs" { keep = $0 } END { print keep }'
+}
+
+is_fat_fs() {
+	case "$1" in
+	vfat | fat32 | msdos) return 0 ;;
+	esac
+	return 1
+}
+
 preflight_image() {
 	local archive_list="${work_dir}/archive.list"
 	local mirror=""
@@ -1702,18 +1718,59 @@ preflight_image() {
 	done
 
 	# 2b) 任何其它挂载在 / 之下的路径同样会残留：只允许伪文件系统与 ESP
-	local mnt="" mnt_fs="" mnt_src=""
+	local mnt="" mnt_fs="" mnt_src="" r_fs="" r_src=""
 	while read -r mnt mnt_fs mnt_src; do
 		[ -n "$mnt" ] || continue
+		# systemd（gpt-auto-generator / *.automount）用 autofs 占位，findmnt 只报
+		# autofs 而不是真实文件系统。不解析就会把真正的 ESP 当成「独立挂载点」拒绝，
+		# 也使 esp.src 拿不到 grub-install 需要的挂载点。触发是只读操作，
+		# 只让内核按需挂载该目录，不动任何数据。
+		if [ "$mnt_fs" = "autofs" ]; then
+			# 触发后同一挂载点会有两层：autofs 占位 + 真实文件系统。
+			# findmnt /efi 会输出两行（例如 `autofs systemd-1`、`vfat /dev/vda15`），
+			# 后挂的那层才是用户看到的内容。mount_layer_line 取最后一层非 autofs，
+			# 否则 mnt_fs 会变成两行文本，后面所有 fstype 匹配全部失配。
+			local r_line=""
+			r_line="$(mount_layer_line "$mnt")"
+			r_fs="$(printf '%s\n' "$r_line" | awk 'NF > 1 { print $2 }')"
+			r_src="$(printf '%s\n' "$r_line" | awk 'NF > 2 { print $3 }')"
+			if [ -n "$r_fs" ]; then
+				echo "提示：$mnt 是自动挂载（autofs，源 ${mnt_src:-未知}），已触发为 $r_fs（源 ${r_src:-未知}）"
+				mnt_fs="$r_fs"
+				mnt_src="$r_src"
+			else
+				case "$mnt_src" in
+				systemd-1)
+					# systemd 的自动挂载占位点没解析出文件系统：说明没有对应的分区/介质。
+					# 它本身不含旧系统文件，-xdev 也不会进入，残留的只是空目录。
+					echo "提示：$mnt 是 systemd 自动挂载占位点（未解析出文件系统），不含旧系统文件，跳过"
+					continue
+					;;
+				*)
+					err "$mnt 是 autofs 挂载（源 ${mnt_src:-未知}），触发后仍无法确定其上内容是否会被删除。请先手工卸载后重试"
+					;;
+				esac
+			fi
+		fi
 		case "$mnt" in
 		/ | /dev | /dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/*) continue ;;
 		/boot)
 			[ "${boot_separate:-0}" -eq 1 ] && continue
 			;;
 		/boot/efi | /efi)
-			case "$mnt_fs" in
-			vfat | fat32 | msdos) continue ;;
-			esac
+			if is_fat_fs "$mnt_fs"; then
+				# 真 ESP：抹盘不会碰它（-xdev 跳过），grub-install 要往里写。
+				# 记下挂载点与设备：抹盘后 automount 可能已失效，install_grub
+				# 需要能够自己把它挂回来，否则 grub-install 会把 EFI 文件
+				# 写进根文件系统，重启后固件找不到引导项。
+				echo "$mnt" >"${root_dir}/esp.src" 2>/dev/null || true
+				local esp_layer=""
+				esp_layer="$(mount_layer_line "$mnt")"
+				if [ -n "$esp_layer" ]; then
+					printf '%s\n' "$esp_layer" >"${root_dir}/esp.dev.src" 2>/dev/null || true
+				fi
+				continue
+			fi
 			# 非 FAT 的 /efi 不可能是 ESP，真机常见两种：
 			#  1) 同一文件系统里的 bind mount 或目录挂载 —— st_dev 与 / 相同，
 			#     -xdev 仍会删除其内容，不会残留，也没理由要求用户手工卸载；
@@ -3159,9 +3216,15 @@ write_minimal_fstab() {
 		fi
 		[ -n "$esp_dir" ] || esp_dir="/boot/efi"
 		local esp_src="" esp_uuid="" esp_fs=""
-		if findmnt -rno SOURCE,FSTYPE "$esp_dir" >/dev/null 2>&1; then
-			read -r esp_src esp_fs < <(findmnt -rno SOURCE,FSTYPE "$esp_dir" 2>/dev/null | head -1) || true
-			esp_uuid="$(findmnt -rno UUID "$esp_dir" 2>/dev/null | head -1)"
+		# /efi 常是 systemd 的 autofs 占位：直接 findmnt 会先拿到 autofs/systemd-1，
+		# 写进 fstab 就是一行开不了机的假设备。mount_layer_line 先只读触发，
+		# 再取最后一层非 autofs，字段为 `target fstype source uuid`。
+		local esp_layer=""
+		esp_layer="$(mount_layer_line "$esp_dir")"
+		if [ -n "$esp_layer" ]; then
+			esp_src="$(printf '%s\n' "$esp_layer" | awk 'NF > 2 { print $3 }')"
+			esp_fs="$(printf '%s\n' "$esp_layer" | awk 'NF > 2 { print $2 }')"
+			esp_uuid="$(printf '%s\n' "$esp_layer" | awk 'NF > 3 { print $4 }')"
 			if [ -n "$esp_uuid" ]; then
 				esp_line="UUID=$esp_uuid $esp_dir ${esp_fs:-vfat} defaults 0 1"
 			elif [ -n "$esp_src" ]; then
@@ -4262,7 +4325,30 @@ install_grub() {
 		fi
 		[ -n "$efi_dir" ] || efi_dir="/boot/efi"
 		echo "使用 ESP 目录：$efi_dir"
-		mkdir -p "$efi_dir"
+		# ESP 必须是真挂着的 FAT 分区。systemd 的 autofs 占位在抹盘后可能已失效，
+		# 那时 mkdir -p 会在根文件系统里造一个空 /efi，grub-install 就把 EFI 文件
+		# 写进根分区、真 ESP 一个字节没变 —— 重启后固件找不到引导项。
+		local esp_fs_now="" esp_dev="" esp_uuid_esp=""
+		esp_fs_now="$(mount_layer_line "$efi_dir" | awk 'NF > 1 { print $2 }')"
+		if ! is_fat_fs "$esp_fs_now"; then
+			if [ -s "${root_dir}/esp.dev.src" ]; then
+				esp_dev="$(awk 'NF > 2 { print $3 }' "${root_dir}/esp.dev.src")"
+				esp_uuid_esp="$(awk 'NF > 3 { print $4 }' "${root_dir}/esp.dev.src")"
+			fi
+			mkdir -p "$efi_dir"
+			if [ -n "$esp_uuid_esp" ]; then
+				echo "提示：$efi_dir 未挂载，按抹盘前记录的 UUID 挂回 ESP（$esp_uuid_esp）"
+				mount "UUID=$esp_uuid_esp" "$efi_dir" || true
+			elif [ -n "$esp_dev" ]; then
+				echo "提示：$efi_dir 未挂载，按抹盘前记录的设备挂回 ESP（$esp_dev）"
+				mount "$esp_dev" "$efi_dir" || true
+			fi
+			esp_fs_now="$(mount_layer_line "$efi_dir" | awk 'NF > 1 { print $2 }')"
+			if ! is_fat_fs "$esp_fs_now"; then
+				err "无法确认 $efi_dir 上是 ESP（当前：${esp_fs_now:-未挂载}）。此时继续会把 EFI 文件写进根文件系统，重启后固件找不到引导项。请手工挂载 ESP 到 $efi_dir 后重试"
+			fi
+		fi
+		echo "ESP 已挂载：$efi_dir（$esp_fs_now）"
 		# 有些 VPS/虚拟机的 efivarfs 只读（没有真正的 NVRAM），写引导变量会失败，
 		# 但引导文件本身照样能装 —— 只是要靠固件默认路径 EFI/BOOT/BOOTX64.EFI 引导。
 		# 这种情况用 --no-nvram 重试，并把提示打出来，避免整台机器卡在这一步。
