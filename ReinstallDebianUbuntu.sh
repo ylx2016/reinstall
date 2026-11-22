@@ -1572,6 +1572,16 @@ download_image() {
 	"$busybox_path" --help >/dev/null 2>&1 || err "BusyBox 测试失败：$busybox_path"
 }
 
+# 挂载点与根文件系统是否同一个设备。同一设备意味着 -xdev 仍会遍历并删除其内容
+# （bind mount 很常见），不会残留旧文件；只有真正独立的分区才会被跳过。
+# 判断不出来时按「不同设备」返回非 0，走保守的硬失败路径。
+is_same_device_as_root() {
+	local root_dev="" mnt_dev=""
+	root_dev="$(stat -c %d / 2>/dev/null)" || return 1
+	mnt_dev="$(stat -c %d "$1" 2>/dev/null)" || return 1
+	[ -n "$root_dev" ] && [ -n "$mnt_dev" ] && [ "$root_dev" = "$mnt_dev" ]
+}
+
 preflight_image() {
 	local archive_list="${work_dir}/archive.list"
 	local mirror=""
@@ -1701,8 +1711,22 @@ preflight_image() {
 			[ "${boot_separate:-0}" -eq 1 ] && continue
 			;;
 		/boot/efi | /efi)
-			case "$mnt_fs" in vfat | fat32 | msdos) continue ;; esac
-			err "$mnt 不是 FAT ESP，不能作为 EFI 系统分区使用"
+			case "$mnt_fs" in
+			vfat | fat32 | msdos) continue ;;
+			esac
+			# 非 FAT 的 /efi 不可能是 ESP，真机常见两种：
+			#  1) 同一文件系统里的 bind mount 或目录挂载 —— st_dev 与 / 相同，
+			#     -xdev 仍会删除其内容，不会残留，也没理由要求用户手工卸载；
+			#  2) 真独立分区 —— 内容会残留，交给下面统一的分区残留检查（措辞才准确）。
+			# 旧逻辑一律按「ESP 配置错误」报错，把这两种情况都说成用户没配好，
+			# 真机上直接卡住、无处可改。
+			if is_same_device_as_root "$mnt"; then
+				echo "提示：$mnt（$mnt_fs）与根文件系统同一设备、不是 ESP，随根文件系统一起清理"
+				continue
+			fi
+			# 非 FAT 且真是独立分区：不是 ESP 配置错误，而是会残留的独立挂载。
+			# 打印文件系统与设备，用户才知道自己该卸载什么。
+			echo "提示：$mnt 挂的是 $mnt_fs（源 ${mnt_src:-未知}），不是 ESP，按独立挂载点处理"
 			;;
 		"$root_dir" | "$root_dir"/*) continue ;;
 		esac
@@ -1729,8 +1753,22 @@ preflight_image() {
 			continue
 			;;
 		esac
-		err "$mnt 是独立挂载点，删除阶段（-xdev）会跳过它，其内容将残留在新系统中。请先卸载或合并后重试"
+		err "$mnt 是独立挂载点（$mnt_fs，源 ${mnt_src:-未知}），删除阶段（-xdev）会跳过它，其内容将残留在新系统中。请先卸载或合并后重试"
 	done < <(findmnt -rno TARGET,FSTYPE,SOURCE 2>/dev/null)
+
+	# 2c) UEFI 固件却没有任何已挂载的 FAT ESP：grub-install --efi-directory=/boot/efi
+	#     会把 EFI 文件写进根文件系统，重启后固件那里根本没有可引导目标。
+	#     这种失败发生在抹盘之后就无法挽回，必须在预检拦住。
+	#     awk 不用 exit 提前退出：findmnt 被 SIGPIPE 会在 pipefail 下产生 141。
+	if [ -d /sys/firmware/efi ]; then
+		local esp_hit=""
+		esp_hit="$(findmnt -rno TARGET,FSTYPE 2>/dev/null |
+			awk '($2 == "vfat" || $2 == "fat32" || $2 == "msdos") &&
+				($1 == "/boot" || $1 == "/boot/efi" || $1 == "/efi") && !seen { print $1; seen = 1 }')"
+		if [ -z "$esp_hit" ]; then
+			err "固件是 UEFI，但 /boot、/boot/efi、/efi 上都没有挂载 FAT ESP。此时 GRUB 会把引导文件写进根文件系统，重启后固件找不到引导项。请先把 EFI 系统分区挂载到 /boot/efi 后重试（已中止，现有系统未改动）"
+		fi
+	fi
 
 	# 确认前后须保持同一套 /boot 挂载；防止在等待交互期间换盘/新增子挂载。
 	findmnt -rno TARGET,SOURCE,FSTYPE >"${work_dir}/mounts.preflight" || err "无法记录挂载拓扑"
