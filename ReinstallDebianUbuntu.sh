@@ -766,10 +766,11 @@ get_versions() {
 		ver_url="$cn_base_url"
 		ver_fallback="$base_url"
 	fi
-	if ! curl_c -fsSL --max-time 60 "$ver_url" -o "$versions_file" || [ ! -s "$versions_file" ]; then
+	# 目录可能返回压缩响应；先由 curl 解码，再交给 grep 解析版本。
+	if ! curl_c --compressed -fsSL --max-time 60 "$ver_url" -o "$versions_file" || [ ! -s "$versions_file" ]; then
 		if [ -n "$ver_fallback" ]; then
 			echo "警告：$ver_url 获取失败，尝试 $ver_fallback"
-			curl_c -fsSL --max-time 60 "$ver_fallback" -o "$versions_file" ||
+			curl_c --compressed -fsSL --max-time 60 "$ver_fallback" -o "$versions_file" ||
 				err "无法获取版本列表：$ver_url"
 		else
 			err "无法获取版本列表：$ver_url"
